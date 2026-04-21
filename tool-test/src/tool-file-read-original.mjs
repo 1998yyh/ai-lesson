@@ -6,7 +6,7 @@ import fs from 'node:fs/promises';
 import { z } from 'zod';
 
 const model = new ChatOpenAI({
-  modelName: process.env.MODEL_NAME || "qwen3-coder-next",
+  modelName: process.env.MODEL_NAME || "qwen-plus",
   apiKey: process.env.DASHSCOPE_API_KEY,
   temperature: 0,
   configuration: {

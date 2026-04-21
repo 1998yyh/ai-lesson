@@ -2,7 +2,7 @@ import 'dotenv/config';
 import { ChatOpenAI } from '@langchain/openai';
 
 const model = new ChatOpenAI({
-  modelName: "qwen3-coder-next",
+  modelName: process.env.MODEL_NAME || "qwen-plus",
   apiKey: process.env.DASHSCOPE_API_KEY,
   configuration: {
     baseURL: process.env.DASHSCOPE_BASE_URL,
