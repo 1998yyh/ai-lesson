@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Agent Memory 机制解析</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/reveal.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/theme/black.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/plugin/highlight/monokai.css">
+  <style>
+    .reveal { font-size: 32px; }
+    .reveal h1 { font-size: 2em; color: #42b883; }
+    .reveal h2 { font-size: 1.5em; color: #42b883; }
+    .reveal h3 { font-size: 1.2em; color: #64d8a4; }
+    .reveal pre { font-size: 0.55em; }
+    .reveal table { font-size: 0.68em; margin: 0 auto; }
+    .reveal th { background: #333; color: #42b883; }
+    .reveal td, .reveal th { padding: 8px 14px; border: 1px solid #555; }
+    .reveal .highlight-green { color: #42b883; }
+    .reveal .highlight-red { color: #ff6b6b; }
+    .reveal .highlight-yellow { color: #ffd93d; }
+    .reveal .box { background: rgba(66,184,131,0.1); border: 1px solid #42b883; border-radius: 8px; padding: 20px; margin: 10px 0; }
+    .reveal .box-red { background: rgba(255,107,107,0.1); border: 1px solid #ff6b6b; border-radius: 8px; padding: 20px; margin: 10px 0; }
+    .reveal .box-yellow { background: rgba(255,217,61,0.1); border: 1px solid #ffd93d; border-radius: 8px; padding: 20px; margin: 10px 0; }
+    .reveal .small { font-size: 0.65em; }
+    .reveal ul { text-align: left; }
+    .reveal ol { text-align: left; }
+    .reveal .two-col { display: flex; gap: 20px; }
+    .reveal .two-col > div { flex: 1; }
+    .star { color: #ffd93d; }
+  </style>
+</head>
+<body>
+<div class="reveal">
+<div class="slides">
+
+<section>
+  <h1>Agent Memory<br>机制解析</h1>
+  <p style="color:#aaa;">短期记忆、长期记忆、上下文压缩、向量检索与生产架构</p>
+  <p class="small" style="color:#666;">基于 LangChain.js + DashScope + Redis + Milvus</p>
+</section>
+
+<section>
+  <h2>目录</h2>
+  <ol>
+    <li>Memory 的本质</li>
+    <li>短期记忆 STM</li>
+    <li>长期记忆 LTM</li>
+    <li>上下文窗口管理</li>
+    <li>摘要压缩机制</li>
+    <li>Retrieval Memory 检索式记忆</li>
+    <li>Milvus 向量记忆</li>
+    <li>生产级 Memory 架构</li>
+    <li>核心代码片段</li>
+  </ol>
+</section>
+
+<section>
+  <section><h2>Memory 的本质</h2></section>
+  <section>
+    <h3>LLM 没有真正的“记忆”</h3>
+    <div class="box-red">
+      <p>模型每次调用只看本次请求里的内容：</p>
+      <pre><code>System Prompt + Messages + 当前用户输入</code></pre>
+    </div>
+    <div class="box">
+      <p>Agent Memory 的本质：</p>
+      <pre><code>在模型调用前，应用程序把相关历史内容重新组织后塞进上下文。</code></pre>
+    </div>
+  </section>
+  <section>
+    <h3>Memory 解决什么问题？</h3>
+    <table>
+      <tr><th>问题</th><th>说明</th></tr>
+      <tr><td>上下文连贯</td><td>理解“继续”“刚才那个”“它”</td></tr>
+      <tr><td>用户个性化</td><td>记住用户偏好、身份、长期事实</td></tr>
+      <tr><td>历史回忆</td><td>能找回很久之前聊过的内容</td></tr>
+      <tr><td>成本控制</td><td>不把全量历史粗暴塞进 Prompt</td></tr>
+    </table>
+  </section>
+</section>
+
+<section>
+  <section><h2>STM：短期记忆</h2></section>
+  <section>
+    <h3>STM 的定义</h3>
+    <div class="box">
+      <p>STM，Short-Term Memory，服务当前会话，让模型理解最近几轮对话。</p>
+    </div>
+    <table>
+      <tr><th>维度</th><th>说明</th></tr>
+      <tr><td>作用范围</td><td>当前会话 / 当前任务</td></tr>
+      <tr><td>存储对象</td><td>原始 Message 列表</td></tr>
+      <tr><td>典型介质</td><td>内存、文件、Redis</td></tr>
+      <tr><td>读取方式</td><td>直接拼进 Prompt</td></tr>
+      <tr><td>核心问题</td><td>不能无限增长</td></tr>
+    </table>
+  </section>
+  <section>
+    <h3>STM 核心流程</h3>
+    <pre><code>用户消息 → 写入 history
+AI 回复 → 写入 history
+下一轮调用 → system + history 一起传给 LLM</code></pre>
+    <p class="highlight-yellow">记忆不是模型自己存的，是 history.getMessages() 又塞回去了。</p>
+  </section>
+  <section>
+    <h3>内存历史核心代码</h3>
+    <pre><code class="language-javascript">import { ChatOpenAI } from '@langchain/openai';
+import { InMemoryChatMessageHistory } from '@langchain/core/chat_history';
+import { HumanMessage, SystemMessage } from '@langchain/core/messages';
+
+const model = new ChatOpenAI({
+  modelName: process.env.MODEL_NAME,
+  apiKey: process.env.DASHSCOPE_API_KEY,
+  temperature: 0,
+  configuration: { baseURL: process.env.DASHSCOPE_BASE_URL },
+});
+
+const history = new InMemoryChatMessageHistory();
+const systemMessage = new SystemMessage('你是一个友好的做菜助手。');
+
+await history.addMessage(new HumanMessage('红烧肉怎么做？'));
+
+const response = await model.invoke([
+  systemMessage,
+  ...(await history.getMessages()),
+]);
+
+await history.addMessage(response);</code></pre>
+  </section>
+</section>
+
+<section>
+  <section><h2>文件记忆与 Redis 记忆</h2></section>
+  <section>
+    <h3>文件记忆：持久化但不适合生产</h3>
+    <pre><code class="language-javascript">import { FileSystemChatMessageHistory } from '@langchain/community/stores/message/file_system';
+
+const history = new FileSystemChatMessageHistory({
+  filePath: './chat_history.json',
+  sessionId: 'user_session_001',
+});
+
+await history.addMessage(new HumanMessage('我想学做红烧肉'));
+const messages = await history.getMessages();</code></pre>
+  </section>
+  <section>
+    <h3>文件记忆的问题</h3>
+    <table>
+      <tr><th>缺点</th><th>原因</th></tr>
+      <tr><td class="highlight-red">性能差</td><td>每次全量读写 JSON</td></tr>
+      <tr><td class="highlight-red">并发风险</td><td>多进程写同一文件会冲突</td></tr>
+      <tr><td class="highlight-red">无语义检索</td><td>只能全量读出来</td></tr>
+      <tr><td class="highlight-red">不适合大规模</td><td>会话多了管理混乱</td></tr>
+    </table>
+  </section>
+  <section>
+    <h3>Redis 记忆：生产热数据</h3>
+    <pre><code class="language-javascript">import { RedisChatMessageHistory } from '@langchain/community/stores/message/ioredis';
+
+const history = new RedisChatMessageHistory({
+  sessionId: 'cooking-chat-demo-001',
+  sessionTTL: 300,
+  url: 'redis://localhost:6379',
+});
+
+await history.addMessage(new HumanMessage('我叫张三'));
+const messages = await history.getMessages();</code></pre>
+  </section>
+  <section>
+    <h3>Redis 的定位</h3>
+    <div class="two-col">
+      <div class="box">
+        <h3>适合</h3>
+        <ul>
+          <li>当前活跃会话</li>
+          <li>最近 N 轮消息</li>
+          <li>带 TTL 的临时上下文</li>
+          <li>多实例共享状态</li>
+        </ul>
+      </div>
+      <div class="box-red">
+        <h3>不适合</h3>
+        <ul>
+          <li>永久归档全部历史</li>
+          <li>复杂审计分析</li>
+          <li>语义检索</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</section>
+
+<section>
+  <section><h2>上下文窗口管理</h2></section>
+  <section>
+    <h3>STM 的核心问题：上下文爆炸</h3>
+    <pre><code>SystemPrompt + message_1 + message_2 + ... + message_999 + 当前问题</code></pre>
+    <ul>
+      <li class="highlight-red">Token 成本越来越高</li>
+      <li class="highlight-red">响应越来越慢</li>
+      <li class="highlight-red">可能超出 context window</li>
+      <li class="highlight-red">无关历史干扰回答</li>
+    </ul>
+  </section>
+  <section>
+    <h3>按消息数量截断</h3>
+    <pre><code class="language-javascript">const maxMessages = 6;
+const allMessages = await history.getMessages();
+const trimmedMessages = allMessages.slice(-maxMessages);</code></pre>
+    <div class="box-yellow">
+      <p>截断能防爆，但会失忆。</p>
+    </div>
+  </section>
+  <section>
+    <h3>按 Token 截断</h3>
+    <pre><code class="language-javascript">import { trimMessages } from '@langchain/core/messages';
+import { getEncoding } from 'js-tiktoken';
+
+const enc = getEncoding('cl100k_base');
+
+function countTokens(messages, encoder) {
+  let total = 0;
+  for (const msg of messages) {
+    const content = typeof msg.content === 'string'
+      ? msg.content
+      : JSON.stringify(msg.content);
+    total += encoder.encode(content).length;
+  }
+  return total;
+}
+
+const trimmedMessages = await trimMessages(allMessages, {
+  maxTokens: 1000,
+  tokenCounter: async (msgs) => countTokens(msgs, enc),
+  strategy: 'last',
+});</code></pre>
+  </section>
+</section>
+
+<section>
+  <section><h2>摘要压缩机制</h2></section>
+  <section>
+    <h3>摘要解决什么？</h3>
+    <div class="box">
+      <p>截断会直接丢弃旧消息，摘要压缩则把旧消息浓缩成 summary。</p>
+    </div>
+    <pre><code>SystemPrompt
++ 历史摘要 summary
++ 最近 N 轮原始对话
++ 当前用户输入</code></pre>
+  </section>
+  <section>
+    <h3>摘要核心代码</h3>
+    <pre><code class="language-javascript">import { getBufferString, SystemMessage } from '@langchain/core/messages';
+
+async function summarizeHistory(messages) {
+  if (messages.length === 0) return '';
+
+  const conversationText = getBufferString(messages, {
+    humanPrefix: '用户',
+    aiPrefix: '助手',
+  });
+
+  const summaryPrompt = `请总结以下对话的核心内容，保留重要事实和结论：
+
+${conversationText}
+
+总结：`;
+
+  const summaryResponse = await model.invoke([
+    new SystemMessage(summaryPrompt),
+  ]);
+
+  return summaryResponse.content;
+}</code></pre>
+  </section>
+  <section>
+    <h3>摘要 + 最近消息组合</h3>
+    <pre><code class="language-javascript">const keepRecent = 4;
+const recentMessages = allMessages.slice(-keepRecent);
+const messagesToSummarize = allMessages.slice(0, -keepRecent);
+
+const summary = await summarizeHistory(messagesToSummarize);
+
+const contextMessages = [
+  systemMessage,
+  new SystemMessage(`历史对话摘要：${summary}`),
+  ...recentMessages,
+  new HumanMessage(userInput),
+];
+
+const response = await model.invoke(contextMessages);</code></pre>
+  </section>
+  <section>
+    <h3>为什么最近消息保留原文？</h3>
+    <ul>
+      <li>最近对话包含当前指代关系</li>
+      <li>最近对话保留用户语气和限制条件</li>
+      <li>摘要会丢失细节，不适合替代所有上下文</li>
+    </ul>
+  </section>
+</section>
+
+<section>
+  <section><h2>LTM：长期记忆</h2></section>
+  <section>
+    <h3>LTM 的定义</h3>
+    <div class="box">
+      <p>LTM 不是保存所有聊天记录，而是保存长期值得记住的信息。</p>
+    </div>
+    <table>
+      <tr><th>应该写入</th><th>不应该写入</th></tr>
+      <tr><td>用户身份</td><td>临时闲聊</td></tr>
+      <tr><td>长期偏好</td><td>一次性任务状态</td></tr>
+      <tr><td>稳定事实</td><td>模型自己编的回答</td></tr>
+      <tr><td>重要决策</td><td>能从代码 / git 查到的信息</td></tr>
+      <tr><td>用户明确要求记住</td><td>没有长期价值的寒暄</td></tr>
+    </table>
+  </section>
+  <section>
+    <h3>LTM 写入流水线</h3>
+    <pre><code>对话文本
+  → 记忆抽取 Extract
+  → 重要性评分 Importance
+  → 去重 Deduplicate
+  → 冲突检测 Conflict Check
+  → Embedding 向量化
+  → Upsert 到向量库 / 数据库</code></pre>
+    <p class="highlight-yellow">不是每句话都存，而是抽取长期有用的事实。</p>
+  </section>
+  <section>
+    <h3>记忆抽取 Tool Schema</h3>
+    <pre><code class="language-javascript">const EXTRACT_TOOL = {
+  name: 'save_memory',
+  input_schema: {
+    type: 'object',
+    properties: {
+      memories: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            type: { enum: ['semantic', 'episodic', 'procedural'] },
+            content: { type: 'string', description: '第三人称、自包含' },
+            subject: { type: 'string', description: 'user / project / file:xxx' },
+            importance: { type: 'integer', minimum: 1, maximum: 10 },
+            ttl_days: { type: 'integer' },
+          },
+          required: ['type', 'content', 'subject', 'importance', 'ttl_days'],
+        },
+      },
+    },
+  },
+};</code></pre>
+  </section>
+  <section>
+    <h3>LTM 三种类型</h3>
+    <table>
+      <tr><th>类型</th><th>存什么</th><th>例子</th></tr>
+      <tr><td>Semantic</td><td>稳定事实、偏好、知识</td><td>用户喜欢 TypeScript</td></tr>
+      <tr><td>Episodic</td><td>具体事件、时间、上下文</td><td>某天调试过 Redis</td></tr>
+      <tr><td>Procedural</td><td>操作流程、习惯、规则</td><td>部署前先 test 再 build</td></tr>
+    </table>
+  </section>
+  <section>
+    <h3>重要性评分 importance</h3>
+    <table>
+      <tr><th>分数</th><th>含义</th><th>例子</th></tr>
+      <tr><td>9-10</td><td>身份、安全、不可逆决策</td><td>用户花生过敏</td></tr>
+      <tr><td>7-8</td><td>长期偏好、技术选型</td><td>项目统一用 PostgreSQL</td></tr>
+      <tr><td>5-6</td><td>一般事实、近期目标</td><td>正在做 v2 重构</td></tr>
+      <tr><td>3-4</td><td>临时上下文</td><td>今天临时加班</td></tr>
+      <tr><td>1-2</td><td>闲聊寒暄</td><td>今天天气不错</td></tr>
+    </table>
+  </section>
+</section>
+
+<section>
+  <section><h2>LTM 写入治理</h2></section>
+  <section>
+    <h3>去重与冲突检测</h3>
+    <div class="box">
+      <p>去重：新记忆 embedding 查询 Top-1，相似度高则更新旧记忆。</p>
+    </div>
+    <div class="box-red">
+      <p>冲突：旧记忆“用户使用 MySQL”，新记忆“统一改用 PostgreSQL”。</p>
+    </div>
+  </section>
+  <section>
+    <h3>智能 Upsert 伪代码</h3>
+    <pre><code class="language-javascript">async function smartUpsert(collection, memory, embed) {
+  if (memory.importance < 5) return;
+
+  const conflict = await detectConflict(memory);
+  if (conflict) {
+    await collection.delete({ ids: [conflict.oldId] });
+  }
+
+  const dedup = await findSimilar(memory, 0.92);
+  if (dedup) {
+    return collection.update({
+      ids: [dedup.id],
+      metadatas: [{ ...dedup.meta, updated_at: Date.now() }],
+    });
+  }
+
+  await collection.add({
+    ids: [crypto.randomUUID()],
+    embeddings: [await embed(memory.content)],
+    documents: [memory.content],
+    metadatas: [{ ...memory, created_at: Date.now(), access_count: 0 }],
+  });
+}</code></pre>
+  </section>
+  <section>
+    <h3>遗忘机制</h3>
+    <ul>
+      <li>硬 TTL 到期删除</li>
+      <li>低分记忆清理</li>
+      <li>容量超过上限后淘汰低价值记忆</li>
+      <li>用户主动要求“忘掉关于 X 的事”</li>
+    </ul>
+    <pre><code class="language-javascript">function score(meta, now = Date.now()) {
+  const idle = (now - meta.last_accessed) / 86400_000;
+  const recency = Math.exp(-idle / 30);
+  const freq = Math.log(1 + meta.access_count);
+  const imp = meta.importance / 10;
+  return imp * 0.5 + recency * 0.3 + freq * 0.2;
+}</code></pre>
+  </section>
+</section>
+
+<section>
+  <section><h2>Retrieval Memory</h2></section>
+  <section>
+    <h3>按需召回</h3>
+    <pre><code>用户当前问题
+  → query embedding
+  → 向量库相似度搜索
+  → Top-K 相关历史
+  → 注入 Prompt</code></pre>
+    <div class="box">
+      <p>Retrieval Memory 的核心不是“保存”，而是“召回”。</p>
+    </div>
+  </section>
+  <section>
+    <h3>Embedding 初始化代码</h3>
+    <pre><code class="language-javascript">import { OpenAIEmbeddings } from '@langchain/openai';
+
+const VECTOR_DIM = 1024;
+
+const embeddings = new OpenAIEmbeddings({
+  apiKey: process.env.DASHSCOPE_API_KEY,
+  model: process.env.EMBEDDINGS_MODEL_NAME,
+  configuration: {
+    baseURL: process.env.DASHSCOPE_BASE_URL,
+  },
+  dimensions: VECTOR_DIM,
+});
+
+async function getEmbedding(text) {
+  return embeddings.embedQuery(text);
+}</code></pre>
+  </section>
+</section>
+
+<section>
+  <section><h2>Milvus 向量记忆</h2></section>
+  <section>
+    <h3>Collection 核心结构</h3>
+    <pre><code class="language-javascript">await client.createCollection({
+  collection_name: 'conversations',
+  fields: [
+    { name: 'id', data_type: DataType.VarChar, max_length: 50, is_primary_key: true },
+    { name: 'vector', data_type: DataType.FloatVector, dim: 1024 },
+    { name: 'content', data_type: DataType.VarChar, max_length: 5000 },
+    { name: 'round', data_type: DataType.Int64 },
+    { name: 'timestamp', data_type: DataType.VarChar, max_length: 100 },
+  ],
+});</code></pre>
+  </section>
+  <section>
+    <h3>索引核心代码</h3>
+    <pre><code class="language-javascript">await client.createIndex({
+  collection_name: 'conversations',
+  field_name: 'vector',
+  index_type: IndexType.IVF_FLAT,
+  metric_type: MetricType.COSINE,
+});
+
+await client.loadCollection({
+  collection_name: 'conversations',
+});</code></pre>
+    <p class="small">IVF_FLAT：先聚类分桶，再桶内精确搜索。COSINE：比较语义方向。</p>
+  </section>
+  <section>
+    <h3>写入对话向量</h3>
+    <pre><code class="language-javascript">const conversationText = `用户: ${input}\n助手: ${response.content}`;
+const convVector = await getEmbedding(conversationText);
+
+await client.insert({
+  collection_name: 'conversations',
+  data: [{
+    id: `conv_${Date.now()}`,
+    vector: convVector,
+    content: conversationText,
+    round: roundIndex,
+    timestamp: new Date().toISOString(),
+  }],
+});</code></pre>
+  </section>
+  <section>
+    <h3>检索相关历史</h3>
+    <pre><code class="language-javascript">async function retrieveRelevantConversations(query, k = 2) {
+  const queryVector = await getEmbedding(query);
+
+  const searchResult = await client.search({
+    collection_name: 'conversations',
+    vector: queryVector,
+    limit: k,
+    metric_type: MetricType.COSINE,
+    output_fields: ['id', 'content', 'round', 'timestamp'],
+  });
+
+  return searchResult.results;
+}</code></pre>
+  </section>
+  <section>
+    <h3>检索结果注入 Prompt</h3>
+    <pre><code class="language-javascript">const retrieved = await retrieveRelevantConversations(userInput, 2);
+
+const relevantHistory = retrieved
+  .map((conv, index) => {
+    return `[历史对话 ${index + 1}]\n轮次: ${conv.round}\n${conv.content}`;
+  })
+  .join('\n\n---\n\n');
+
+const messages = [
+  new SystemMessage('你是一个会参考历史对话回答问题的助手。'),
+  new HumanMessage(`相关历史对话：\n${relevantHistory}\n\n用户问题：${userInput}`),
+];
+
+const response = await model.invoke(messages);</code></pre>
+  </section>
+  <section>
+    <h3>metric_type 选择</h3>
+    <table>
+      <tr><th>指标</th><th>含义</th><th>适合场景</th></tr>
+      <tr><td>COSINE</td><td>看向量方向</td><td class="highlight-green">文本语义、RAG、长期记忆</td></tr>
+      <tr><td>L2</td><td>看空间距离</td><td>图像、传统 ML 特征</td></tr>
+      <tr><td>IP</td><td>看点积</td><td>推荐系统、归一化向量</td></tr>
+      <tr><td>JACCARD</td><td>看集合重合度</td><td>标签集合、二值集合</td></tr>
+      <tr><td>HAMMING</td><td>看二进制位差异</td><td>哈希、指纹、二值向量</td></tr>
+    </table>
+  </section>
+</section>
+
+<section>
+  <section><h2>生产级 Memory 架构</h2></section>
+  <section>
+    <h3>三层架构</h3>
+    <pre><code>第三层：会话管理
+  user_id → session_id → messages
+  用户画像 / 长期偏好 / 多会话隔离
+
+第二层：上下文管理
+  滑动窗口 + 摘要压缩 + RAG 检索 + 结构化记忆
+
+第一层：存储层
+  Redis 热数据 + DB 持久化 + 向量数据库</code></pre>
+  </section>
+  <section>
+    <h3>生产请求流程</h3>
+    <pre><code>用户请求到达
+  → Redis 读取最近 N 轮消息
+  → DB 读取用户画像 / 长期偏好
+  → 向量库检索相关历史片段
+  → 拼接上下文
+  → 调用 LLM 生成回复
+  → 同步写 Redis
+  → 异步落库 PostgreSQL
+  → 异步向量化写入 Milvus
+  → 检查是否触发摘要更新</code></pre>
+  </section>
+  <section>
+    <h3>技术选型</h3>
+    <table>
+      <tr><th>能力</th><th>推荐方案</th></tr>
+      <tr><td>热数据缓存</td><td>Redis</td></tr>
+      <tr><td>对话归档</td><td>PostgreSQL / MongoDB</td></tr>
+      <tr><td>向量检索</td><td>Milvus / pgvector / Qdrant</td></tr>
+      <tr><td>异步任务</td><td>BullMQ / Redis Stream</td></tr>
+      <tr><td>元数据管理</td><td>PostgreSQL JSONB</td></tr>
+    </table>
+  </section>
+</section>
+
+<section>
+  <section><h2>最佳实践总结</h2></section>
+  <section>
+    <h3>工程规则</h3>
+    <ol>
+      <li>STM 不要无限塞历史，必须做窗口控制</li>
+      <li>摘要适合旧历史，最近几轮最好保留原文</li>
+      <li>LTM 不要每句话都存，先抽取长期事实</li>
+      <li>写入 LTM 前要做重要性过滤、去重、冲突检测</li>
+      <li>Retrieval Memory 只召回 Top-K，不要召回太多</li>
+      <li>文本语义检索优先 COSINE</li>
+      <li>抽取、embedding、归档尽量异步</li>
+    </ol>
+  </section>
+  <section>
+    <h2>一句话总结</h2>
+    <div class="box">
+      <p style="font-size:1.08em;">
+        Agent Memory 不是让模型真的长脑子，<br>
+        而是在每次调用前，把该记住的东西筛出来、压缩好、检索到，<br>
+        再塞回 Prompt。
+      </p>
+    </div>
+    <p class="small" style="margin-top:40px; color:#666;">感谢观看</p>
+  </section>
+</section>
+
+</div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/reveal.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/plugin/highlight/highlight.js"></script>
+<script>
+Reveal.initialize({
+  hash: true,
+  slideNumber: true,
+  plugins: [RevealHighlight],
+  transition: 'slide',
+  width: 1200,
+  height: 700,
+});
+</script>
+</body>
+</html>

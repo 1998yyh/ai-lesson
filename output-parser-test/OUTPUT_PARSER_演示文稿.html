@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LangChain Output Parser 与结构化输出</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/reveal.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/theme/black.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/plugin/highlight/monokai.css">
+  <style>
+    .reveal { font-size: 32px; }
+    .reveal h1 { font-size: 2em; color: #42b883; }
+    .reveal h2 { font-size: 1.5em; color: #42b883; }
+    .reveal h3 { font-size: 1.2em; color: #64d8a4; }
+    .reveal pre { font-size: 0.55em; }
+    .reveal table { font-size: 0.7em; margin: 0 auto; }
+    .reveal th { background: #333; color: #42b883; }
+    .reveal td, .reveal th { padding: 8px 16px; border: 1px solid #555; }
+    .reveal .highlight-green { color: #42b883; }
+    .reveal .highlight-red { color: #ff6b6b; }
+    .reveal .highlight-yellow { color: #ffd93d; }
+    .reveal .box { background: rgba(66,184,131,0.1); border: 1px solid #42b883; border-radius: 8px; padding: 20px; margin: 10px 0; }
+    .reveal .box-red { background: rgba(255,107,107,0.1); border: 1px solid #ff6b6b; border-radius: 8px; padding: 20px; margin: 10px 0; }
+    .reveal .small { font-size: 0.65em; }
+    .reveal ul { text-align: left; }
+    .reveal .two-col { display: flex; gap: 20px; }
+    .reveal .two-col > div { flex: 1; }
+    .star { color: #ffd93d; }
+  </style>
+</head>
+<body>
+<div class="reveal">
+<div class="slides">
+
+<!-- ==================== 封面 ==================== -->
+<section>
+  <h1>LangChain Output Parser<br>与结构化输出</h1>
+  <p style="color:#aaa;">从 JSON.parse 到 withStructuredOutput 的进化之路</p>
+  <p class="small" style="color:#666;">基于 LangChain.js + 通义千问（DashScope）</p>
+</section>
+
+<!-- ==================== 目录 ==================== -->
+<section>
+  <h2>目录</h2>
+  <ol>
+    <li>为什么需要结构化输出？</li>
+    <li>四种方式（递进）</li>
+    <li>源码架构解析</li>
+    <li>流式输出四大场景</li>
+    <li>最佳实践与选型建议</li>
+  </ol>
+</section>
+
+<!-- ==================== 为什么 ==================== -->
+<section>
+  <section>
+    <h2>为什么需要结构化输出？</h2>
+  </section>
+  <section>
+    <h3>LLM 返回的是文本</h3>
+    <div class="box-red">
+      <p>模型返回：</p>
+      <pre><code>爱因斯坦（Albert Einstein），1879年出生于德国...
+他提出了相对论...</code></pre>
+      <p class="highlight-red">你的代码怎么从这段话里提取 birth_year = 1879？</p>
+    </div>
+  </section>
+  <section>
+    <h3>我们需要的是这个</h3>
+    <div class="box">
+      <pre><code class="language-json">{
+  "name": "爱因斯坦",
+  "birth_year": 1879,
+  "nationality": ["德国", "美国"],
+  "famous_theory": "相对论"
+}</code></pre>
+      <p class="highlight-green">结构化 = 可编程 = 可存库 = 可展示</p>
+    </div>
+  </section>
+</section>
+
+<!-- ==================== 方式一 ==================== -->
+<section>
+  <section>
+    <h2>方式一：Prompt 硬要求</h2>
+    <p><span class="star">&#11088;</span> 最简单但最不靠谱</p>
+  </section>
+  <section>
+    <h3>代码示例</h3>
+    <pre><code class="language-javascript">const question = "请以 JSON 格式返回，包含 name、birth_year...";
+const response = await model.invoke(question);
+const result = JSON.parse(response.content); // 祈祷它别出错</code></pre>
+  </section>
+  <section>
+    <h3>问题</h3>
+    <ul>
+      <li class="highlight-red">模型可能返回 <code>```json ... ```</code> 包裹 &rarr; JSON.parse 炸了</li>
+      <li class="highlight-red">模型可能不听话，返回纯文本</li>
+      <li class="highlight-red">没有 Schema 校验，字段可能缺失或类型错误</li>
+    </ul>
+  </section>
+</section>
+
+<!-- ==================== 方式二 ==================== -->
+<section>
+  <section>
+    <h2>方式二：OutputParser</h2>
+    <p><span class="star">&#11088;&#11088;</span> LangChain 内置解析器</p>
+  </section>
+  <section>
+    <h3>JsonOutputParser</h3>
+    <pre><code class="language-javascript">import { JsonOutputParser } from '@langchain/core/output_parsers';
+
+const parser = new JsonOutputParser();
+const chain = prompt.pipe(model).pipe(parser);
+const result = await chain.invoke({ query, format_instructions });
+// result 已经是 JS 对象，自动处理了 ```json 包裹</code></pre>
+    <div class="box">
+      <p>自动剥离 markdown 代码块 &rarr; JSON.parse</p>
+    </div>
+  </section>
+  <section>
+    <h3>StructuredOutputParser + Zod</h3>
+    <pre><code class="language-javascript">import { StructuredOutputParser } from '@langchain/core/output_parsers';
+import { z } from 'zod';
+
+const schema = z.object({
+  name: z.string().describe("科学家姓名"),
+  birth_year: z.number().describe("出生年份"),
+  nationality: z.array(z.string()).describe("国籍列表"),
+});
+
+const parser = StructuredOutputParser.fromZodSchema(schema);
+// 解析 + Zod Schema 校验！</code></pre>
+  </section>
+  <section>
+    <h3>StructuredOutputParser 比 JsonOutputParser 多了什么？</h3>
+    <ol>
+      <li><strong>字符串内换行处理</strong> &mdash; 防止 JSON.parse 报错</li>
+      <li><strong>Zod Schema 校验</strong> &mdash; 确保数据结构正确</li>
+      <li><strong>getFormatInstructions()</strong> &mdash; 生成详细引导词注入 prompt</li>
+    </ol>
+  </section>
+  <section>
+    <h3>支持复杂嵌套 Schema</h3>
+    <pre><code class="language-javascript">const schema = z.object({
+  name: z.string(),
+  awards: z.array(z.object({
+    name: z.string(),
+    year: z.number(),
+    reason: z.string().optional(),
+  })),
+  education: z.object({
+    university: z.string(),
+    degree: z.string(),
+  }).optional(),
+});</code></pre>
+    <p class="small">嵌套对象、可选字段、数组 &mdash; 都能处理</p>
+  </section>
+</section>
+
+<!-- ==================== 方式三 ==================== -->
+<section>
+  <section>
+    <h2>方式三：Tool / Function Calling</h2>
+    <p><span class="star">&#11088;&#11088;&#11088;</span> 模型原生结构化</p>
+  </section>
+  <section>
+    <h3>核心区别</h3>
+    <div class="two-col">
+      <div class="box-red">
+        <h3>OutputParser</h3>
+        <p>模型返回<strong>文本</strong></p>
+        <p>&darr;</p>
+        <p>你来解析 JSON</p>
+      </div>
+      <div class="box">
+        <h3>Tool 方式</h3>
+        <p>模型返回 <strong>tool_calls</strong></p>
+        <p>&darr;</p>
+        <p>天然结构化！</p>
+      </div>
+    </div>
+  </section>
+  <section>
+    <h3>"假工具"技巧</h3>
+    <pre><code class="language-javascript">// 定义一个永远不会执行的工具，借用 Function Calling 机制
+const extractInfo = tool(
+  async (input) => JSON.stringify(input), // 占位
+  { name: 'extract_info', schema: scientistSchema }
+);
+
+const modelWithTools = model.bindTools([extractInfo]);
+const response = await modelWithTools.invoke("介绍爱因斯坦");
+
+// 数据在 tool_calls 里，不在 content 里！
+const result = response.tool_calls[0].args; // 已经是对象</code></pre>
+  </section>
+</section>
+
+<!-- ==================== 方式四 ==================== -->
+<section>
+  <section>
+    <h2>方式四：withStructuredOutput</h2>
+    <p><span class="star">&#11088;&#11088;&#11088;&#11088;</span> <span class="highlight-green">官方推荐，一行搞定</span></p>
+  </section>
+  <section>
+    <h3>最简代码</h3>
+    <pre><code class="language-javascript">const structuredModel = model.withStructuredOutput(scientistSchema);
+const result = await structuredModel.invoke("介绍牛顿");
+// result 直接就是 { name, birth_year, ... } 对象</code></pre>
+    <div class="box">
+      <p>底层 = bindTools + 提取 args，但你不用写样板代码</p>
+    </div>
+  </section>
+  <section>
+    <h3>调试模式：includeRaw</h3>
+    <pre><code class="language-javascript">const structuredModel = model.withStructuredOutput(schema, {
+  includeRaw: true,
+});
+const response = await structuredModel.invoke("...");
+
+response.raw    // 原始 AIMessage（调试用）
+response.parsed // 解析后的结构化对象</code></pre>
+    <p class="small">解析失败时，从 raw 里找原因</p>
+  </section>
+</section>
+
+<!-- ==================== 四种方式总结 ==================== -->
+<section>
+  <h2>四种方式总结对比</h2>
+  <table>
+    <tr><th>方式</th><th>原理</th><th>可靠性</th><th>推荐度</th></tr>
+    <tr><td>Prompt + JSON.parse</td><td>文本 &rarr; 手动解析</td><td class="highlight-red">低</td><td>&#11088;</td></tr>
+    <tr><td>OutputParser</td><td>文本 &rarr; 自动解析 + 校验</td><td class="highlight-yellow">中</td><td>&#11088;&#11088;</td></tr>
+    <tr><td>bindTools（手动）</td><td>原生 tool_calls</td><td class="highlight-green">高</td><td>&#11088;&#11088;&#11088;</td></tr>
+    <tr><td>withStructuredOutput</td><td>封装 bindTools</td><td class="highlight-green">高</td><td>&#11088;&#11088;&#11088;&#11088;</td></tr>
+  </table>
+</section>
+
+<!-- ==================== 源码架构 ==================== -->
+<section>
+  <section>
+    <h2>源码架构解析</h2>
+  </section>
+  <section>
+    <h3>继承体系</h3>
+    <pre><code>Runnable（万物基类，.pipe() 链式调用）
+  └── BaseLLMOutputParser（AIMessage → 提取 text → parseResult）
+       └── BaseOutputParser（parseResult → parse(text)）
+            ├── JsonOutputParser（parseJsonMarkdown → JSON.parse）
+            └── StructuredOutputParser（正则剥代码块 → JSON.parse → Zod）</code></pre>
+  </section>
+  <section>
+    <h3>LCEL 管道执行流程</h3>
+    <pre><code>prompt.invoke({ query, format_instructions })
+  → [SystemMessage, HumanMessage]
+  → model.invoke(messages)
+  → AIMessage { content: "```json\n{...}\n```" }
+  → parser.invoke(aiMessage)
+  → 剥离代码块 → JSON.parse → Zod 校验
+  → JS 对象 ✅</code></pre>
+  </section>
+  <section>
+    <h3>parseJsonMarkdown 核心逻辑</h3>
+    <ol>
+      <li>找第一个 <code>```</code> 的位置</li>
+      <li>没有代码块？直接 JSON.parse</li>
+      <li>跳过 <code>```json</code> 后的换行</li>
+      <li>找到闭合的 <code>```</code>，截取中间内容</li>
+      <li>交给 JSON.parse</li>
+    </ol>
+    <p class="small">本质：正则/字符串截取去掉 markdown 包装，然后 JSON.parse</p>
+  </section>
+</section>
+
+<!-- ==================== 流式输出 ==================== -->
+<section>
+  <section>
+    <h2>流式输出四大场景</h2>
+  </section>
+  <section>
+    <h3>invoke vs stream</h3>
+    <div class="two-col">
+      <div class="box-red">
+        <h3>invoke</h3>
+        <p>等 3 秒...</p>
+        <p>&darr;</p>
+        <p>一大段文字出现</p>
+      </div>
+      <div class="box">
+        <h3>stream</h3>
+        <p>文字一个个蹦出来</p>
+        <p>&darr;</p>
+        <p>打字机效果</p>
+      </div>
+    </div>
+  </section>
+  <section>
+    <h3>场景一：基础流式</h3>
+    <pre><code class="language-javascript">const stream = await model.stream("你的问题");
+for await (const chunk of stream) {
+  process.stdout.write(chunk.content);
+}</code></pre>
+    <p>适用：聊天界面、长文本生成</p>
+  </section>
+  <section>
+    <h3>场景二：流式 + OutputParser</h3>
+    <pre><code class="language-javascript">let fullContent = '';
+for await (const chunk of stream) {
+  fullContent += chunk.content;
+  process.stdout.write(chunk.content); // 边流式显示
+}
+const result = await parser.parse(fullContent); // 最后再解析</code></pre>
+    <p>策略：先给用户看 &rarr; 再结构化解析</p>
+  </section>
+  <section>
+    <h3>场景三：流式 + Tool Calls</h3>
+    <pre><code class="language-javascript">import { concat } from '@langchain/core/utils/stream';
+
+let finalMessage = null;
+for await (const chunk of stream) {
+  finalMessage = finalMessage === null
+    ? chunk
+    : concat(finalMessage, chunk);
+}
+const result = finalMessage.tool_calls[0].args;</code></pre>
+    <p><code>concat()</code> 智能合并所有 chunk 碎片</p>
+  </section>
+  <section>
+    <h3>场景四：手动拼接</h3>
+    <ul>
+      <li>完全控制拼接逻辑</li>
+      <li>实时显示进度（"已接收 3/5 个字段"）</li>
+      <li>可以提前使用部分数据</li>
+    </ul>
+    <div class="box-red">
+      <p>代码复杂，大部分时候用 <code>concat()</code> 就够了</p>
+    </div>
+  </section>
+  <section>
+    <h3>流式选择建议</h3>
+    <table>
+      <tr><th>场景</th><th>推荐</th></tr>
+      <tr><td>聊天界面</td><td class="highlight-green">model.stream()</td></tr>
+      <tr><td>Agent 工具调用</td><td class="highlight-yellow">直接用 invoke</td></tr>
+      <tr><td>结构化输出</td><td class="highlight-yellow">直接用 invoke</td></tr>
+      <tr><td>需要实时进度</td><td class="highlight-green">手动拼接 / concat + 计数器</td></tr>
+    </table>
+  </section>
+</section>
+
+<!-- ==================== 最佳实践 ==================== -->
+<section>
+  <section>
+    <h2>最佳实践 (2024-2025)</h2>
+  </section>
+  <section>
+    <h3>选型指南</h3>
+    <table>
+      <tr><th>场景</th><th>推荐方案</th></tr>
+      <tr><td>模型支持 Tool Calling</td><td class="highlight-green">withStructuredOutput</td></tr>
+      <tr><td>模型不支持 Tool Calling</td><td>StructuredOutputParser + Zod</td></tr>
+      <tr><td>简单 JSON 提取</td><td>JsonOutputParser</td></tr>
+      <tr><td>需要调试</td><td>includeRaw: true</td></tr>
+    </table>
+  </section>
+  <section>
+    <h3>关键技巧</h3>
+    <ol>
+      <li>始终用 <code>.describe()</code> 描述 Zod 字段</li>
+      <li>结构化场景用 <code>temperature: 0</code></li>
+      <li>生产环境用 <code>OutputFixingParser</code> 或 <code>.withRetry()</code> 兜底</li>
+      <li>工具调用和结构化输出 &rarr; 用 invoke，不用 stream</li>
+      <li>DashScope Embedding 限制 batchSize: 10</li>
+    </ol>
+  </section>
+  <section>
+    <h3>迁移建议</h3>
+    <div class="box">
+      <ul>
+        <li><strong>新项目</strong>：直接用 <code>withStructuredOutput</code></li>
+        <li><strong>旧项目</strong>：<code>StructuredOutputParser</code> 仍可用，建议逐步迁移</li>
+        <li><strong>@langchain/core 0.2+</strong>：大多数 Chat Model 原生支持</li>
+      </ul>
+    </div>
+  </section>
+</section>
+
+<!-- ==================== 总结 ==================== -->
+<section>
+  <h2>一句话总结</h2>
+  <div class="box">
+    <p style="font-size:1.2em;">
+      <span class="highlight-green">withStructuredOutput</span> 一行搞定结构化输出<br>
+      <span class="highlight-yellow">OutputParser</span> 是文本解析的保底方案<br>
+      <span class="highlight-red">流式</span>留给聊天界面，工具调用用 invoke
+    </p>
+  </div>
+  <p class="small" style="margin-top:40px; color:#666;">感谢观看</p>
+</section>
+
+</div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/reveal.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/plugin/highlight/highlight.js"></script>
+<script>
+Reveal.initialize({
+  hash: true,
+  slideNumber: true,
+  plugins: [RevealHighlight],
+  transition: 'slide',
+  width: 1200,
+  height: 700,
+});
+</script>
+</body>
+</html>
